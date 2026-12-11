@@ -20,6 +20,7 @@ import matplotlib.pyplot as plt
 
 API_BASE_URL = "https://www.elprisetjustnu.se/api/v1/prices"
 PRICE_CLASS_PATTERN = re.compile(r"^SE[1-4]$")
+SWEDEN_TZ = ZoneInfo("Europe/Stockholm")
 
 
 def get_required_environment(name: str) -> str:
@@ -32,15 +33,35 @@ def get_required_environment(name: str) -> str:
 def fetch_prices(price_class: str, date: datetime) -> list[dict]:
     url = f"{API_BASE_URL}/{date:%Y/%m-%d}_{price_class}.json"
     request = Request(url, headers={"User-Agent": "discord-notifier/1.0"})
-    try:
-        with urlopen(request, timeout=30) as response:
-            prices = json.load(response)
-    except HTTPError as error:
-        raise RuntimeError(f"Electricity price API returned HTTP {error.code}") from error
+    with urlopen(request, timeout=30) as response:
+        prices = json.load(response)
 
     if not isinstance(prices, list) or not prices:
         raise RuntimeError("The electricity price API returned no prices")
     return prices
+
+
+def fetch_prices_with_fallback(
+    price_class: str, date: datetime
+) -> tuple[list[dict], datetime]:
+    try:
+        return fetch_prices(price_class, date), date
+    except HTTPError as error:
+        if error.code != 404:
+            raise RuntimeError(
+                f"Electricity price API returned HTTP {error.code}"
+            ) from error
+        fallback_date = date - timedelta(days=1)
+        print(
+            f"Prices for {date:%Y-%m-%d} not found (HTTP 404); "
+            f"falling back to {fallback_date:%Y-%m-%d}"
+        )
+        try:
+            return fetch_prices(price_class, fallback_date), fallback_date
+        except HTTPError as fallback_error:
+            raise RuntimeError(
+                f"Electricity price API returned HTTP {fallback_error.code}"
+            ) from fallback_error
 
 
 def format_prices(
@@ -238,8 +259,8 @@ def main() -> int:
         if not PRICE_CLASS_PATTERN.fullmatch(price_class):
             raise RuntimeError("PRISKLASS must be one of SE1, SE2, SE3, or SE4")
 
-        target_date = datetime.now() + timedelta(days=1)
-        prices = fetch_prices(price_class, target_date)
+        target_date = datetime.now(SWEDEN_TZ) + timedelta(days=1)
+        prices, target_date = fetch_prices_with_fallback(price_class, target_date)
         summary, _, _, _, price_points = format_prices(prices)
         send_to_discord(
             webhook_url,
